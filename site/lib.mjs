@@ -19,6 +19,7 @@
 // 이 파일은 거래소의 돈 계산을 하지 않는다. 주문이 맞는지는 거래소(broker.py)가 판단한다.
 
 import * as market from './market.mjs';
+import { handleMcpRoutes, isMcpPath, revokeMcp } from './mcp.mjs';
 
 const te = new TextEncoder();
 const b64uToBytes = (s) => {
@@ -255,6 +256,30 @@ async function pendingApps(env, fetchFn) {
   return out;
 }
 
+/** 그 계좌의 요청 번호 결과 (/api/v1/requests/{id} 와 MCP get_request 가 함께 쓴다). */
+async function lookupRequest(env, id, cid, fetchFn) {
+  const [acct, checks, q] = await Promise.all([
+    readJsonFile(env, `docs/data/accounts/${id}.json`, fetchFn),
+    readJsonFile(env, `docs/data/checks/${id}.json`, fetchFn),
+    repoFile(env, `inbox/${id}/${cid.replace(/:/g, '_')}.json`, fetchFn)]);
+  return requestStatus(cid, acct, checks, q.ok);
+}
+
+/** 요청 파일을 그 계좌의 창구(inbox/{이름표}/)에 올린다. 반환 GitHub 응답. */
+async function putInbox(env, id, req, fetchFn) {
+  return gh(env, `contents/inbox/${id}/${req.client_id.replace(/:/g, '_')}.json`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ message: `요청 ${id}`, branch: branch(env), content: bytesToB64(te.encode(JSON.stringify(req))) }) }, fetchFn);
+}
+
+/** 요청 횟수 막이 (1분 RATE_PER_MIN 번) — 넘었으면 true. */
+function overRate(key) {
+  const minute = Math.floor(Date.now() / 60000);
+  const [m0, n0] = rate.get(key) || [minute, 0];
+  const n = m0 === minute ? n0 + 1 : 1;
+  rate.set(key, [minute, n]);
+  return n > RATE_PER_MIN;
+}
+
 async function handleApply(request, env, fetchFn, url) {
   if (url.pathname !== '/api/v1/apply' || request.method !== 'POST') return json({ error: '없는 주소이거나 보내는 방식이 다릅니다' }, 404);
   const ip = request.headers.get('CF-Connecting-IP') || 'x';
@@ -303,11 +328,7 @@ async function handleAgent(request, env, fetchFn, url) {
   try { cfg = await loadConfig(env, fetchFn); } catch (e) { return json({ error: '거래소 자료를 읽지 못했습니다' }, 502); }
   const ag = await agentFromKey(request, cfg, env);
   if (!ag) return json({ error: '열쇠가 없거나 맞지 않습니다 (Authorization: Bearer pxk_…)' }, 401);
-  const minute = Math.floor(Date.now() / 60000);
-  const [m0, n0] = rate.get(ag.hash) || [minute, 0];
-  const n = m0 === minute ? n0 + 1 : 1;
-  rate.set(ag.hash, [minute, n]);
-  if (n > RATE_PER_MIN) return json({ error: `요청이 너무 많습니다 (1분에 ${RATE_PER_MIN}번까지)` }, 429);
+  if (overRate(ag.hash)) return json({ error: `요청이 너무 많습니다 (1분에 ${RATE_PER_MIN}번까지)` }, 429);
   const get = request.method === 'GET';
   try {
     if (path === '/api/v1/account' && get) {
@@ -327,23 +348,14 @@ async function handleAgent(request, env, fetchFn, url) {
       const rand = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('');
       req.client_id = body.client_id || `api-${stamp}-${rand}`;
       req.requested_at = now.toISOString();
-      const file = `inbox/${ag.id}/${req.client_id.replace(/:/g, '_')}.json`;
-      const r = await gh(env, `contents/${file}`, { method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message: `요청 ${ag.id}`, branch: branch(env), content: bytesToB64(te.encode(JSON.stringify(req))) }) }, fetchFn);
+      const r = await putInbox(env, ag.id, req, fetchFn);
       if (r.status === 422) return json({ error: '같은 client_id 의 요청이 아직 창구에 있습니다' }, 409);
       if (!r.ok) return json({ error: '거래소에 전하지 못했습니다. 잠시 뒤 다시 보내 주세요.' }, 502);
       return json({ ok: true, client_id: req.client_id, status: 'queued',
                     message: '창구에 올렸습니다. 보통 20~60초 뒤 /api/v1/requests/{client_id} 에서 결과를 볼 수 있습니다.' }, 202);
     }
     const rm = /^\/api\/v1\/requests\/([A-Za-z0-9._:-]{1,60})$/.exec(path);
-    if (rm && get) {
-      const cid = rm[1];
-      const [acct, checks, q] = await Promise.all([
-        readJsonFile(env, `docs/data/accounts/${ag.id}.json`, fetchFn),
-        readJsonFile(env, `docs/data/checks/${ag.id}.json`, fetchFn),
-        repoFile(env, `inbox/${ag.id}/${cid.replace(/:/g, '_')}.json`, fetchFn)]);
-      return json(requestStatus(cid, acct, checks, q.ok));
-    }
+    if (rm && get) return json(await lookupRequest(env, ag.id, rm[1], fetchFn));
     if (get && (path === '/api/v1/market' || path === '/api/v1/search' || path === '/api/v1/quote')) {
       if (path === '/api/v1/market') return json(await market.overview(fetchFn));
       if (path === '/api/v1/search') return json(await market.search(url.searchParams.get('q'), fetchFn));
@@ -366,6 +378,16 @@ const SESSION_DAYS = 30;
 const PW_ITER = 100000;                                  // Cloudflare Workers 의 PBKDF2 상한
 const loginRate = new Map();                             // 보낸 곳(IP) → [시, 횟수]
 const b64u = (bytes) => bytesToB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/** 로그인 시도 막이 (IP 시간당 20번) — /api/login 과 MCP 연결 로그인(/oauth/authorize)이 함께 센다. 넘었으면 true. */
+function tooManyLogins(request) {
+  const ip = request.headers.get('CF-Connecting-IP') || 'x';
+  const hour = Math.floor(Date.now() / 3600000);
+  const [h0, n0] = loginRate.get(ip) || [hour, 0];
+  const n = h0 === hour ? n0 + 1 : 1;
+  loginRate.set(ip, [hour, n]);
+  return n > 20;
+}
 
 export function pwProblem(pw) {
   if (typeof pw !== 'string' || pw.length < 8) return '비밀번호는 8자 이상으로 정해 주세요';
@@ -454,12 +476,7 @@ async function handleLogin(request, env, fetchFn, url) {
     return new Response(null, { status: 303, headers: { Location: '/login', 'Set-Cookie': cookie('', 0), 'cache-control': 'no-store' } });
   }
   // POST /api/login {id, password} (또는 예전 {key})
-  const ip = request.headers.get('CF-Connecting-IP') || 'x';
-  const hour = Math.floor(Date.now() / 3600000);
-  const [h0, n0] = loginRate.get(ip) || [hour, 0];
-  const n = h0 === hour ? n0 + 1 : 1;
-  loginRate.set(ip, [hour, n]);
-  if (n > 20) return json({ error: '시도가 너무 많습니다. 한 시간 뒤에 다시 해 주세요.' }, 429);
+  if (tooManyLogins(request)) return json({ error: '시도가 너무 많습니다. 한 시간 뒤에 다시 해 주세요.' }, 429);
   if (!sameOrigin(request)) return json({ error: '이 화면에서 보낸 요청이 아닙니다' }, 403);
   const body = await readBody(request);
   if (!body) return json({ error: '요청 내용을 읽을 수 없습니다' }, 400);
@@ -494,6 +511,7 @@ export async function handle(request, env, next, fetchFn = fetch) {
   if (path.startsWith('/api/v1/')) return handleAgent(request, env, fetchFn, url);   // 에이전트는 로그인 대신 열쇠
   if (path === '/api/login' && request.method === 'POST') return handleLogin(request, env, fetchFn, url);
   if (path === '/logout' || path === '/api/logout') return handleLogin(request, env, fetchFn, url);
+  if (isMcpPath(path)) return handleMcpRoutes(request, env, fetchFn, url, DEPS);   // Claude 커넥터 (OAuth + /mcp) — site/mcp.mjs
   if (path === '/agents' && request.method === 'GET') return new Response(null, { status: 301, headers: { Location: '/agents.md' } });
   if (path === '/agents.md' && request.method === 'GET') {           // 에이전트 안내 — 로그인 없이 (원본은 저장소의 에이전트-안내.md, 올릴 때 복사)
     const res = await next();
@@ -538,6 +556,13 @@ export async function handle(request, env, next, fetchFn = fetch) {
                  has_password: !!(await pwOf(env, p)), has_key: keys.length > 0 });
     }
     return json({ members: out });
+  }
+
+  if (path === '/api/mcp/revoke') {                       // 내 설정: Claude 연결 끊기 — 이 계좌로 받은 MCP 출입증·갱신증이 모두 끊긴다
+    if (request.method !== 'POST') return json({ error: '보내는 방식이 올바르지 않습니다' }, 405);
+    if (!sameOrigin(request)) return json({ error: '이 화면에서 보낸 요청이 아닙니다' }, 403);
+    try { await revokeMcp(env, me.id, DEPS); } catch (e) { return json({ error: '끊지 못했습니다. 잠시 뒤 다시 해 주세요.' }, 503); }
+    return json({ ok: true, message: 'Claude 연결을 끊었습니다. 다시 쓰려면 Claude 의 커넥터 화면에서 다시 연결(로그인)하세요.' });
   }
 
   if (path === '/api/password' || path === '/api/key') {   // 내 설정: 비밀번호 바꾸기 · 에이전트 열쇠 만들기 (자기 계좌만)
@@ -632,3 +657,7 @@ export async function handle(request, env, next, fetchFn = fetch) {
   headers.set('x-robots-tag', 'noindex, nofollow');
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
+
+// site/mcp.mjs 가 쓰는 것 (같은 계좌 확인·같은 창구·같은 막이를 그대로 쓴다)
+const DEPS = { json, kvGet, kvPut, loadConfig, accountId, validId, pwOf, pwTag, checkPassword, tooManyLogins, overRate,
+               readJsonFile, putInbox, lookupRequest, cleanRequest, market, te, b64u, b64uToBytes, sha256hex };
