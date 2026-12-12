@@ -68,6 +68,14 @@ code{display:block; font-family:'IBM Plex Mono',ui-monospace,monospace; font-siz
       <p class="msg" id="bm" role="status"></p>
     </div>
   </section>
+
+  <section>
+    <h2>Claude 연결</h2>
+    <p>Claude(claude.ai·앱)의 커넥터로 이 계좌를 연결했다면, 여기서 한 번에 끊습니다. 끊으면 Claude 가 받은 출입증이 모두 무효가 되고, 다시 쓰려면 Claude 쪽에서 다시 연결(로그인)해야 합니다. 비밀번호를 바꿔도 끊깁니다.</p>
+    <p>커넥터 주소: <b>https://exchange.sharktalk.co.kr/mcp</b> — 지금은 조회와 주문 <b>검사만</b> 됩니다(주문은 나가지 않습니다).</p>
+    <button type="button" class="sec" id="mgo">Claude 연결 끊기</button>
+    <p class="msg" id="mm" role="status"></p>
+  </section>
 </div>
 <script>
 const $ = (s) => document.querySelector(s);
@@ -121,6 +129,15 @@ $('#kgo').addEventListener('click', async () => {
     $('#kout').classList.remove('hide');
     say($('#km'), j.message, 'ok');
   } catch (err) { $('#kgo').disabled = false; say($('#km'), '만들지 못했습니다. 잠시 뒤 다시 해 주세요.', 'bad'); }
+});
+$('#mgo').addEventListener('click', async () => {
+  if (!confirm('이 계좌에 연결된 Claude 를 모두 끊을까요?')) return;
+  $('#mgo').disabled = true; say($('#mm'), '끊는 중입니다.');
+  try {
+    const [r, j] = await post('/api/mcp/revoke');
+    $('#mgo').disabled = false;
+    say($('#mm'), r.ok ? j.message : (j.error || '끊지 못했습니다.'), r.ok ? 'ok' : 'bad');
+  } catch (err) { $('#mgo').disabled = false; say($('#mm'), '끊지 못했습니다. 잠시 뒤 다시 해 주세요.', 'bad'); }
 });
 $('#copyb').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText($('#brief').textContent); say($('#bm'), '복사했습니다.', 'ok'); }
