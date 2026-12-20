@@ -101,7 +101,7 @@ const P = await pkce();
 const q = (o = {}) => '/oauth/authorize?' + new URLSearchParams({ response_type: 'code', client_id: CID, redirect_uri: CB, state: 'st-1',
   code_challenge: P.c, code_challenge_method: 'S256', scope: 'read', resource: site + '/mcp', ...o }).toString();
 r = await req(q());
-check('맞는 요청이면 로그인·허락 화면 (돌아갈 곳 claude.ai 를 보여 주고, 틀에 넣지 못하게)', r.status === 200 && /claude\.ai/.test(r.data) && /조회와 검사만/.test(r.data)
+check('맞는 요청이면 로그인·허락 화면 (돌아갈 곳 claude.ai 를 보여 주고, 틀에 넣지 못하게)', r.status === 200 && /claude\.ai/.test(r.data) && /조회만/.test(r.data) && /주문까지/.test(r.data) && /name="grant" value="read" checked/.test(r.data)
       && /name="password"/.test(r.data) && r.headers.get('x-frame-options') === 'DENY'
       && /form-action 'self' https:\/\/claude\.ai/.test(r.headers.get('content-security-policy')) && r.headers.get('referrer-policy') === 'same-origin');
 r = await req(q({ redirect_uri: 'https://evil.example/cb' }));
@@ -151,10 +151,12 @@ r = await req('/mcp', { method: 'POST', auth: AT, body: { jsonrpc: '2.0', method
 check('알림은 202, 본문 없음', r.status === 202 && r.data === '');
 r = await rpcCall(AT, 'tools/list');
 const names = (r.data.result.tools || []).map((t) => t.name);
-check('도구는 여섯 가지 — 주문·취소·지켜보기 도구가 없다', names.sort().join() === 'check_order,get_account,get_market,get_quote,get_request,search_symbol'
-      && !names.some((n) => /place|^order|cancel|watch|fork|admin|trade/.test(n)) && TOOLS.length === 6, names.join());
+check('read 범위: 도구는 여섯 가지 — 주문·취소·지켜보기 도구가 tools/list 에 없다', names.sort().join() === 'check_order,get_account,get_market,get_quote,get_request,search_symbol'
+      && !names.some((n) => /place|^order|cancel|watch|fork|admin|trade/.test(n)) && TOOLS.length === 8, names.join());
 check('조회 도구 다섯은 readOnlyHint', r.data.result.tools.filter((t) => t.annotations.readOnlyHint).map((t) => t.name).sort().join() === 'get_account,get_market,get_quote,get_request,search_symbol');
-check('없는 도구(place_order)는 부를 수 없다', (await rpcCall(AT, 'tools/call', { name: 'place_order', arguments: { symbol: 'MU', side: 'buy', qty: 1 } })).data.error?.code === -32602);
+puts = [];
+check('read 범위로는 place_order·cancel_order 를 부를 수 없고 창구에 아무것도 안 올라간다', (await rpcCall(AT, 'tools/call', { name: 'place_order', arguments: { symbol: 'MU', side: 'buy', qty: 1 } })).data.error?.code === -32602
+      && (await rpcCall(AT, 'tools/call', { name: 'cancel_order', arguments: { order: 'O0001', why: 'x' } })).data.error?.code === -32602 && puts.length === 0);
 check('없는 method 는 -32601', (await rpcCall(AT, 'resources/list')).data.error?.code === -32601);
 check('GET /mcp 는 405 (상태 없음)', (await req('/mcp', { auth: AT })).status === 405);
 check('모르는 MCP-Protocol-Version 머리말은 400', (await req('/mcp', { method: 'POST', auth: AT, headers: { 'MCP-Protocol-Version': '1999-01-01' }, body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status === 400);
@@ -179,6 +181,49 @@ onPut = null;
 check('검사 결과가 나오면 checked 와 결과', toolJson(res).status === 'checked' && toolJson(res).result.ok === true, JSON.stringify(res));
 check('dry_run 이 아닌 요청은 한 번도 나가지 않았다', puts.every((p) => p.body.dry_run === true));
 
+console.log('trade 범위 — 주문까지');
+const PT = await pkce();
+r = await authz({ code_challenge: PT.c, grant: 'trade' });
+r = await req('/oauth/token', { method: 'POST', form: { grant_type: 'authorization_code', code: new URL(r.headers.get('location')).searchParams.get('code'),
+  redirect_uri: CB, client_id: CID, code_verifier: PT.v } });
+const TAT = r.data.access_token, TRT = r.data.refresh_token;
+check('허락 화면에서 "주문까지"를 고르면 trade 범위', r.data.scope === 'trade');
+const tnames = (await rpcCall(TAT, 'tools/list')).data.result.tools;
+check('trade 범위: tools/list 에 place_order·cancel_order 가 더해지고 destructiveHint', tnames.length === 8
+      && tnames.filter((t) => t.annotations.destructiveHint).map((t) => t.name).sort().join() === 'cancel_order,place_order');
+check('trade 범위 initialize 안내', /주문·취소까지/.test((await rpcCall(TAT, 'initialize', { protocolVersion: '2025-06-18' })).data.result.instructions));
+const acctP1 = files['docs/data/accounts/p1.json'];
+puts = [];
+onPut = (path, body) => { acctP1.orders.push({ id: 'O0002', client_id: body.client_id, status: 'pending', symbol: body.symbol, side: body.side, qty: body.qty }); };
+res = await tool(TAT, 'place_order', { symbol: 'QQQ', side: 'buy', qty: 5, ref: 'D003', dry_run: true, action: 'cancel', account: 'boss', client_id: 'mine' });
+onPut = null;
+const ord = puts[0];
+check('place_order: 자기 창구에 action order, dry_run 없이, mcp-ord- 번호, 계좌·client_id 인자는 무시', puts.length === 1 && ord.path.startsWith('inbox/p1/mcp-ord-')
+      && ord.body.action === 'order' && !('dry_run' in ord.body) && !('account' in ord.body) && /^mcp-ord-/.test(ord.body.client_id)
+      && ord.body.symbol === 'QQQ' && ord.body.qty === 5 && ord.body.ref === 'D003' && ord.body.requested_at, JSON.stringify(puts));
+check('place_order: 거래소가 받으면 accepted 와 주문 (장부에 남음)', toolJson(res).status === 'accepted' && toolJson(res).order.id === 'O0002' && !res.isError, JSON.stringify(res));
+puts = [];
+onPut = (path, body) => { acctP1.orders.find((o) => o.id === 'O0002').result = { client_id: body.client_id }; acctP1.orders.find((o) => o.id === 'O0002').status = 'cancelled'; };
+res = await tool(TAT, 'cancel_order', { order: 'O0002', why: '다시 생각' });
+onPut = null;
+check('cancel_order: action cancel·order·why, mcp-cxl- 번호, 받으면 accepted', puts.length === 1 && puts[0].path.startsWith('inbox/p1/mcp-cxl-') && puts[0].body.action === 'cancel'
+      && puts[0].body.order === 'O0002' && puts[0].body.why === '다시 생각' && toolJson(res).status === 'accepted' && toolJson(res).action === 'cancel', JSON.stringify(res));
+puts = [];
+check('cancel_order: why·order 가 없으면 창구에 올리지 않는다', (await tool(TAT, 'cancel_order', { order: 'O0002', why: ' ' })).isError
+      && (await tool(TAT, 'cancel_order', { order: '../x', why: 'y' })).isError && puts.length === 0);
+onPut = (path, body) => { acctP1.refused = [{ client_id: body.client_id, why: '주문 가능 금액이 모자랍니다', ts: 't' }]; };
+res = await tool(TAT, 'place_order', { symbol: 'QQQ', side: 'buy', qty: 99999 });
+onPut = null;
+check('거래소가 받지 않으면 refused 와 사유 (isError)', toolJson(res).status === 'refused' && /모자랍니다/.test(toolJson(res).why) && res.isError);
+res = await tool(TAT, 'place_order', { symbol: 'USD', side: 'buy', krw: 3000000 });
+check('환전 주문도 같은 길, 결과가 늦으면 queued + client_id', puts.at(-1).body.symbol === 'USD' && puts.at(-1).body.krw === 3000000 && toolJson(res).status === 'queued'
+      && toolJson(res).client_id === puts.at(-1).body.client_id);
+r = await req('/oauth/token', { method: 'POST', form: { grant_type: 'refresh_token', refresh_token: TRT, client_id: CID } });
+check('갱신해도 범위는 그대로 (trade 는 trade, read 는 read)', r.data.scope === 'trade'
+      && (await req('/oauth/token', { method: 'POST', form: { grant_type: 'refresh_token', refresh_token: RT, client_id: CID } })).data.scope === 'read');
+const readBody = JSON.parse(Buffer.from(AT.slice(4).split('.')[0], 'base64url').toString());
+check('read 출입증의 범위만 trade 로 바꾸면 → 401', (await rpcCall(`pxm_${Buffer.from(JSON.stringify({ ...readBody, s: 'trade' })).toString('base64url')}.${AT.slice(4).split('.')[1]}`, 'tools/list')).status === 401);
+
 console.log('위조');
 const D = deps();
 const tagP1 = JSON.parse(kv.get('pw:p1')).hash.slice(-16);
@@ -200,7 +245,7 @@ const P2 = await pkce();
 r = await req('/oauth/authorize', { method: 'POST', headers: { Origin: site }, form: formOf({ id: 'boss', password: PW.boss, code_challenge: P2.c }) });
 const bossCode = new URL(r.headers.get('location')).searchParams.get('code');
 const bossAT = (await req('/oauth/token', { method: 'POST', form: { grant_type: 'authorization_code', code: bossCode, redirect_uri: CB, client_id: CID, code_verifier: P2.v } })).data.access_token;
-check('주인 출입증: 자기(주인) 계좌만, 도구는 같은 여섯 가지', toolJson(await tool(bossAT, 'get_account')).account === '주인'
+check('주인 출입증(read): 자기(주인) 계좌만, 도구는 같은 여섯 가지', toolJson(await tool(bossAT, 'get_account')).account === '주인'
       && (await rpcCall(bossAT, 'tools/list')).data.result.tools.length === 6);
 check('MCP 출입증으로 관리·주문·자료 주소는 열리지 않는다', (await req('/api/admin', { method: 'POST', auth: bossAT, headers: { Origin: site }, body: { action: 'add_player', id: 'x' } })).status === 401
       && (await req('/data/league.json', { auth: bossAT })).status === 401 && (await req('/api/v1/account', { auth: bossAT })).status === 401
